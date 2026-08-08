@@ -525,16 +525,30 @@ async def test_unavailable_verified_executor_creates_failed_task(server_client, 
     async def unavailable(prompt, config):
         raise ExecutorError("Hermes executor was not found: hermes")
     monkeypatch.setattr("hermes_a2a_bridge.server.execute", unavailable)
-    client, _ = server_client
+    client, store = server_client
     response = await client.post(
         "/message:send", headers={"Authorization": "Bearer test-secret-token"},
         json={"message": {"role": "user", "parts": [{"kind": "text", "text": "hello"}]}},
     )
     task = await response.json()
-    assert task["status"]["state"] == "TASK_STATE_FAILED"
-    assert "not found" in task["status"]["message"]["parts"][0]["text"]
-    got = await client.get(f"/tasks/{task['id']}", headers={"Authorization": "Bearer test-secret-token"})
+    # message:send only soft-waits 50ms for a terminal state before returning the
+    # SUBMITTED admission snapshot. Fast failure often lands inside that window on
+    # Linux, but Windows CI scheduling can still return SUBMITTED. Poll durable
+    # store state the same way clients must after a non-terminal send response.
+    task_id = task["id"]
+    for _ in range(100):
+        current = store.get_task(task_id)
+        if current is not None and current.status.state == TaskState.FAILED:
+            break
+        await asyncio.sleep(0.02)
+    current = store.get_task(task_id)
+    assert current is not None
+    assert current.status.state == TaskState.FAILED
+    got = await client.get(f"/tasks/{task_id}", headers={"Authorization": "Bearer test-secret-token"})
     assert got.status == 200
+    body = await got.json()
+    assert body["status"]["state"] == "TASK_STATE_FAILED"
+    assert "not found" in body["status"]["message"]["parts"][0]["text"]
     listed = await client.get("/tasks", headers={"Authorization": "Bearer test-secret-token"})
     assert len(await listed.json()) == 1
 
